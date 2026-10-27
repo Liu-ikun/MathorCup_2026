@@ -1,0 +1,33 @@
+# ---------- Python 虚拟环境 ----------
+.venv/
+venv/
+env/
+
+# ---------- Python 缓存与构建产物 ----------
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+
+# ---------- IDE ----------
+.idea/
+.vscode/
+*.iml
+*.swp
+
+# ---------- 中间产物（可由代码重新生成，不入库） ----------
+Data/processed/
+Problem_*/outputs/cache/
+Sensitivity_Analysis/outputs/cache/
+
+# ---------- 系统与 Office 临时文件 ----------
+Thumbs.db
+desktop.ini
+.DS_Store
+~$*.xlsx
+~$*.docx
+~$*.pptx
