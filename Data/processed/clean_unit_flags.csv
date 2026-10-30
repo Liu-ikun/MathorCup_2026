@@ -1,0 +1,6 @@
+﻿col,is_log10,corr_direct,corr_pow10,evidence
+X2.3.butanedione,False,1.0,0.6476,"corr(c1,cal)≈1"
+X.E..2.nonenal,False,1.0,0.8464,"corr(c1,cal)≈1"
+DMS,True,0.7377,1.0,"corr(10^c1,cal)≈1"
+X4VG,True,0.8887,0.9993,"corr(10^c1,cal)≈1"
+ethanol..v.v.,True,0.8022,1.0,"corr(10^c1,cal)≈1"

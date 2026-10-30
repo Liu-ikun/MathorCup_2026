@@ -20,7 +20,12 @@ dist/
 *.swp
 
 # ---------- 中间产物（可由代码重新生成，不入库） ----------
-Data/processed/
+Data/processed/*
+!Data/processed/clean_chemicals.csv
+!Data/processed/name_map.csv
+!Data/processed/clean_filled_cells.csv
+!Data/processed/clean_floor_cols.csv
+!Data/processed/clean_unit_flags.csv
 Problem_*/outputs/cache/
 Sensitivity_Analysis/outputs/cache/
 

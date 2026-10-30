@@ -1,267 +1,225 @@
 # -*- coding: utf-8 -*-
-"""问题2 主流程: 取数(附件1电价+附件2负载/光伏) -> 三策略求解 -> 侧面验证 -> 模板回填 -> 图表
-路径: 2026_CUMCM/Problem_2/src/main.py
-运行: python main.py [--pv-from-fc] [--report-start 2025-02-01]"""
+"""Q2 主流程：数据 → 共表达网络 → 三法归因 → bootstrap 稳定性 → 两层答案 → 落盘 + golden 验收。
+"""
+from __future__ import annotations
+
+import os
 import sys
 import time
 from pathlib import Path
 
 import matplotlib
+
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+import numpy as np
 import pandas as pd
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-from algorithm import (daily_agg, economy_check, fill_wide, long_table,
-                       make_date_tables, solve_myopic, solve_strategy,
-                       validate, verify_fill, write_full)
-from model import DT
+ROOT = Path(__file__).resolve().parents[2]  # = MathorCup_2026
+sys.path.insert(0, str(ROOT / "Shared_Utils"))
+import data_loader as dl  # noqa: E402
+from algorithm import (  # noqa: E402
+    assign_layer, bootstrap_freq, build_network, community_constrained,
+    connected_components, jaccard_mean, top3_indices,
+)
+from model import (  # noqa: E402
+    conditional_permutation_importance, fit_multi_rf, max_spearman,
+    mdi_importance, permutation_importance,
+)
 
-ROOT = Path(__file__).resolve().parents[2]
-PROC = ROOT / "Problem_2" / "data" / "processed"
-OUT_T = ROOT / "Problem_2" / "outputs" / "tables"
-OUT_F = ROOT / "Problem_2" / "outputs" / "figures"
-OUT_R = ROOT / "Problem_2" / "outputs" / "report"
-TPL = next((p for p in (ROOT / "Shared_Utils" / "data" / "raw" / "附件5" / "result2.xlsx",
-                        ROOT / "Material" / "附件" / "附件5" / "result2.xlsx")
-            if p.exists()), None)
-for d in (OUT_T, OUT_F, OUT_R):
-    d.mkdir(parents=True, exist_ok=True)
-plt.rcParams.update({"font.sans-serif": ["SimHei", "Microsoft YaHei"],
-                     "axes.unicode_minus": False, "axes.grid": True, "grid.alpha": 0.3,
-                     "savefig.dpi": 200, "axes.spines.top": False, "axes.spines.right": False})
+DERIVED = dl.DERIVED_COLS
+PROXIES = ("ethyl_octanoate", "protein.g.L.")
+B = int(os.environ.get("Q2_BOOTSTRAP", "200"))
+WORKERS = int(os.environ.get("Q2_WORKERS", str(max(1, (os.cpu_count() or 2) - 1))))
+THRS = (0.6, 0.7, 0.8)
 
 
-def pick_col(df, keys):
-    for k in keys:
-        for c in df.columns:
-            if k in str(c):
-                return c
-    return None
+def unmojibake(s: str) -> str:
+    try:
+        return s.encode("latin1").decode("utf8")
+    except Exception:
+        return s
 
 
-def load_price():
-    df = pd.read_excel(PROC / "附件1_10min对齐.xlsx")
-    return df[pick_col(df, ["电价"])].astype(float).tolist()
+def build_name_bridge():
+    """8.xlsx 阈值表 → {1.csv 列名: 化学名} 与反向映射（修复 GBK 乱码）。"""
+    thr = dl.load_excel("8.xlsx", "Sensory thresholds")
+    cn = thr["chemical_name"].astype(str).map(unmojibake)
+    r2cn = dict(zip(thr["field_name_R"].astype(str), cn))
+    cn2r = {}
+    for r, c in zip(thr["field_name_R"].astype(str), cn):
+        cn2r.setdefault(c, r)
+    return r2cn, cn2r
 
 
-def to_matrix(df, val_col):
-    """长表 -> (D,144) 矩阵: 按完整时间戳排序后 reshape。
-    '0:00+1' 行时间戳为次日00:00, 排序后恰落在当天区块末尾(第144步), 无错位。"""
-    ts = pd.to_datetime(df["时间"])
-    df = df.assign(_ts=ts).sort_values("_ts")
-    vals = df[val_col].astype(float).to_numpy()
-    if len(vals) % 144:
-        raise SystemExit(f"长表行数 {len(vals)} 不是 144 的整数倍, 无法整形成 (D,144)")
-    dates = df["_ts"].dt.strftime("%Y-%m-%d").to_numpy()[::144].tolist()
-    return vals.reshape(-1, 144).tolist(), dates
-
-
-def load_year_raw():
-    """原始附件2.xlsx 直读: 两个 sheet(小区负载/光伏发电实际功率),
-    列序天然为 00:10..23:50,0:00+1, 即 t=1..144 右端点约定, 无需重排。"""
-    raw = ROOT / "Problem_2" / "data" / "raw" / "附件2.xlsx"
-    sheets = pd.ExcelFile(raw).sheet_names
-    load_sn = next((s for s in sheets if any(k in s for k in ("负荷", "负载"))), None)
-    pv_sn = next((s for s in sheets if any(k in s for k in ("光伏", "发电"))), None)
-    if not load_sn:
-        return None, None, None
-
-    def parse(sn):
-        df = pd.read_excel(raw, sheet_name=sn, header=0)
-        df = df.rename(columns={df.columns[0]: "日期"})
-        df["日期"] = pd.to_datetime(df["日期"])
-        df = df.sort_values("日期")
-        dates = df["日期"].dt.strftime("%Y-%m-%d").tolist()
-        vals = df.drop(columns=["日期"]).astype(float).to_numpy().tolist()
-        return dates, vals
-
-    dates, L = parse(load_sn)
-    PV = parse(pv_sn)[1] if pv_sn else None
-    return L, PV, dates
-
-
-def load_year_data(use_fc_pv):
-    """装载全年 L/PV: 首选 processed 长表(关键字定位序列);
-    长表缺光伏序列时回退原始附件2双sheet直读; 最后兜底 --pv-from-fc(附件3预报)"""
-    d2 = pd.read_excel(PROC / "附件2_长表.xlsx")
-    print("附件2长表列名:", list(d2.columns))
-    val_col = pick_col(d2, ["数值", "값"])
-    var_col = pick_col(d2, ["变量", "序列"])
-    series = {}
-    if var_col:
-        for name, grp in d2.groupby(var_col):
-            series[str(name)] = grp
-    else:
-        series["负荷"] = d2
-    keys = list(series)
-    print("附件2长表变量:", keys)
-    # 按关键字定位序列, 不能按排序取首个: "光"(U+5149) < "小"(U+5C0F), 光伏会排在负载前
-    l_key = next((k for k in keys if any(x in k for x in ("负荷", "负载"))), keys[0])
-    pv_key = next((k for k in keys if any(x in k for x in ("光伏", "发电"))), None)
-    L, dates = to_matrix(series[l_key], val_col)
-    if pv_key:
-        PV, _ = to_matrix(series[pv_key], val_col)
-    else:
-        Lr, PVr, datesr = load_year_raw()
-        if PVr is not None:
-            print("长表无光伏序列 -> 改用原始附件2双sheet直读(负荷与光伏同源, 口径一致)")
-            L, PV, dates = Lr, PVr, datesr
-        elif use_fc_pv:
-            d3 = pd.read_excel(PROC / "附件3_10min宽表.xlsx")
-            d3["日期"] = pd.to_datetime(d3["时间"]).dt.strftime("%Y-%m-%d")
-            d3["时刻"] = pd.to_datetime(d3["时间"]).dt.strftime("%H:%M")
-            fc = d3[d3["时刻"] == "00:00"].set_index("日期")
-            PV = []
-            for d in dates:
-                leads = [float(fc.loc[d, f"预报{h}小时"]) for h in range(1, 25)]
-                PV.append([leads[min(23, t // 6)] for t in range(144)])
-            print("警告: 光伏采用附件3零时发布预报兜底口径")
-        else:
-            raise SystemExit("长表与原始附件2均无光伏序列, 可加 --pv-from-fc 用附件3预报兜底")
-    return L, PV, dates
-
-
-def main():
+def main() -> int:
     t0 = time.time()
-    use_fc_pv = "--pv-from-fc" in sys.argv
-    report_start = None
-    if "--report-start" in sys.argv:
-        report_start = sys.argv[sys.argv.index("--report-start") + 1]
-    c_day = load_price()
-    L, PV, dates = load_year_data(use_fc_pv)
-    D = len(dates)
-    print(f"数据: {D} 天 ({dates[0]} ~ {dates[-1]}), 报告起始: {report_start or '全部'}")
+    out_t = dl.out_dir(2, "tables")
+    out_f = dl.out_dir(2, "figures")
+    out_r = dl.out_dir(2, "report")
 
-    res_b = solve_strategy(c_day, L, PV, storage=True)     # 策略B: 全年全局优化
-    res_a = solve_strategy(c_day, L, PV, storage=False)    # 策略A: 无储能基线
-    res_c = solve_myopic(c_day, L, PV)                     # 策略C: 逐日滚动对照
-    chk = validate(res_b, c_day, L, PV)
-    eco = economy_check(res_b, res_a, res_c)
-    daily_b = daily_agg(res_b, c_day, dates)
-    daily_a = daily_agg(res_a, c_day, dates)
-    win = [d >= "2025-02-01" for d in dates]
-    cost_win = float(daily_b["购电费(元)"][win].sum())
-    buy_win = float(daily_b["购电量kWh"][win].sum())
-    base_spill = sum(max(PV[n][t] - L[n][t], 0.0) * DT
-                     for n in range(D) for t in range(144))
-    spill_b = chk["弃光总量kWh"]
-    if report_start:
-        daily_b = daily_b[daily_b["日期"] >= report_start].reset_index(drop=True)
-        daily_a = daily_a[daily_a["日期"] >= report_start].reset_index(drop=True)
+    beer = dl.load_beer()
+    corr = dl.load_compound_corr()          # 2.csv：231×231 Spearman
+    sens = dl.load_sensory()                # 4.csv：250×53（z 空间）
+    r2cn, cn2r = build_name_bridge()
 
-    if TPL is None:
-        print("未找到附件5模板 result2.xlsx, 跳过模板回填")
-        report, ok = [], None
-    else:
-        report = fill_wide(TPL, OUT_T / "result2.xlsx", res_b, dates, c_day)
-        ok = verify_fill(OUT_T / "result2.xlsx", dates)
-    write_full(OUT_T / "result2_full.xlsx", daily_b, long_table(res_b, c_day, dates, report_start),
-               eco, chk)
-    daily_b.to_csv(OUT_T / "daily_summary.csv", index=False, encoding="utf-8-sig")
+    chem = [c for c in beer.columns if c not in dl.META_COLS]
+    cand = [c for c in chem if c not in DERIVED]
+    dims = [c for c in sens.columns if c not in dl.META_COLS]
+    assert len(cand) == 226 and len(dims) == 50
 
-    dt4 = make_date_tables(res_b, c_day, dates)
-    rows1, rows2, rows3 = [], [], []
-    for key, tb in dt4.items():
-        for lab, v in tb["slots"].items():
-            rows1.append([key, lab, round(v, 4)])
-        rows1.append([key, "全天购电量", round(tb["totals"]["buy"], 4)])
-        rows1.append([key, "全天购电费", round(tb["totals"]["cost"], 4)])
-        for lab, (ch, dis) in tb["blocks"].items():
-            rows2.append([key, lab, round(ch, 4), round(dis, 4)])
-        rows2.append([key, "0:00储电量", round(tb["e0"], 4), ""])
-        rows2.append([key, "24:00储电量", round(tb["e24"], 4), ""])
-        for lab, v in tb["t3"]:
-            rows3.append([key, lab, v])
-    pd.DataFrame(rows1, columns=["日期", "时间段/项目", "计划购电量kWh"]).to_csv(
-        OUT_T / "table1_4dates.csv", index=False, encoding="utf-8-sig")
-    pd.DataFrame(rows2, columns=["日期", "时间段/项目", "充电量kWh", "放电量kWh"]).to_csv(
-        OUT_T / "table2_4dates.csv", index=False, encoding="utf-8-sig")
-    pd.DataFrame(rows3, columns=["日期", "时间段", "紧急购电量kWh"]).to_csv(
-        OUT_T / "table3_4dates.csv", index=False, encoding="utf-8-sig")
+    # ---------- 1. 共表达网络与社区 ----------
+    edges = build_network(corr, 0.7)
+    comps = connected_components(list(corr.columns), edges)
+    cid = {n: k for k, cm in enumerate(comps) for n in cm}
+    derived_cn = {r2cn[d] for d in DERIVED if d in r2cn}
+    n_edges_cand = sum(1 for a, b, _ in edges if a not in derived_cn and b not in derived_cn)
+    print(f"[1] 网络: 节点 231, |ρ|≥0.7 边 {len(edges)}, 剔除派生端点 {n_edges_cand}, 社区 {len(comps)}")
 
-    x = range(len(daily_b))
-    fig, ax = plt.subplots(figsize=(11, 4.5))
-    ax.plot(x, daily_a["购电费(元)"], color="#9aa0a6", lw=1.2, label="无储能基线")
-    ax.plot(x, daily_b["购电费(元)"], color="#4c72b0", lw=1.2, label="全年全局优化")
-    ax.set_xlabel("日序号")
-    ax.set_ylabel("日购电费 (元)")
-    ax.set_title("图1 逐日购电费对比（全局优化 vs 无储能）")
-    ax.legend(frameon=False)
-    fig.tight_layout(); fig.savefig(OUT_F / "fig1_daily_cost.png"); plt.close(fig)
+    rows_sens = []
+    for thr in THRS:
+        e = build_network(corr, thr)
+        c = connected_components(list(corr.columns), e)
+        rows_sens.append({"阈值": thr, "边数": len(e), "社区数": len(c), "最大社区规模": len(c[0])})
+    sens_tab = pd.DataFrame(rows_sens)
 
-    fig, ax = plt.subplots(figsize=(11, 4.5))
-    ax.plot(x, daily_a["购电费(元)"].cumsum(), color="#9aa0a6", lw=1.6, label="无储能基线")
-    ax.plot(x, daily_b["购电费(元)"].cumsum(), color="#4c72b0", lw=1.6, label="全年全局优化")
-    ax.set_xlabel("日序号"); ax.set_ylabel("累计购电费 (元)")
-    ax.set_title("图2 全年累计购电费对比")
-    ax.legend(frameon=False)
-    fig.tight_layout(); fig.savefig(OUT_F / "fig2_cumulative_cost.png"); plt.close(fig)
+    # ---------- 2. RF 基线与三法归因 ----------
+    X_all = beer[chem].copy()
+    for c in X_all.columns:
+        if X_all[c].isna().any():
+            X_all[c] = X_all[c].fillna(X_all[c].median())
+    X = X_all[cand].to_numpy()
+    Y = sens[dims].to_numpy()
+    from sklearn.model_selection import train_test_split
 
-    fig, ax = plt.subplots(figsize=(11, 4.5))
-    ax.plot(x, daily_a["弃光电量kWh"], color="#9aa0a6", lw=1.2, label="无储能弃光")
-    ax.plot(x, daily_b["弃光电量kWh"], color="#2ca02c", lw=1.2, label="有储能弃光")
-    ax.set_xlabel("日序号"); ax.set_ylabel("弃光电量 (kWh)")
-    ax.set_title("图3 逐日弃光对比（储能消纳盈余光伏）")
-    ax.legend(frameon=False)
-    fig.tight_layout(); fig.savefig(OUT_F / "fig3_spill.png"); plt.close(fig)
+    tr, te = train_test_split(np.arange(len(X)), test_size=0.3, random_state=42)
 
-    T = 144
-    for pick, name in [(0, "首日"), (len(daily_b) // 2, "年中"), (len(daily_b) - 1, "末日")]:
-        n0 = pick * T
-        fig, ax = plt.subplots(figsize=(11, 4.2))
-        ax.plot(res_b["E"][n0:n0 + T], color="#2ca02c", lw=1.6, label="储电量")
-        ax2 = ax.twinx()
-        ax2.step(range(T), c_day, where="post", color="#c44e52", lw=1.2, label="电价")
-        ax.set_xlabel("10min 时段"); ax.set_ylabel("储电量 (kWh)")
-        ax2.set_ylabel("电价 (元/kWh)")
-        ax.set_title(f"图4 {name} SOC 与电价（低充高放）")
-        fig.tight_layout(); fig.savefig(OUT_F / f"fig4_soc_{name}.png"); plt.close(fig)
+    rf = fit_multi_rf(X[tr], Y[tr])
+    from sklearn.metrics import r2_score
 
-    fig, ax = plt.subplots(figsize=(7, 4.2))
-    bars = ax.bar(["无储能基线", "全年全局优化", "逐日滚动"],
-                  [res_a["obj"], res_b["obj"], res_c["obj"]],
-                  color=["#9aa0a6", "#4c72b0", "#d62728"], width=0.55)
-    ax.bar_label(bars, fmt="%.0f 元", fontsize=9)
-    ax.set_ylabel("全年购电费 (元)")
-    ax.set_title("图5 三策略经济性对比（全局优于短视）")
-    fig.tight_layout(); fig.savefig(OUT_F / "fig5_strategy_compare.png"); plt.close(fig)
+    r2 = float(np.mean(r2_score(Y[te], rf.predict(X[te]), multioutput="raw_values")))
+    print(f"[2] RF(226) 70/30 R² = {r2:.4f}（对照基线 0.218）")
 
-    lines = [
-        "# 问题2 求解摘要（闭环：建模 → 求解 → 结果分析含侧面验证）",
-        "",
-        f"- 数据: {D} 天 ({dates[0]} ~ {dates[-1]}), 报告窗口: {report_start or '全部'}",
-        f"- 策略B 状态: {res_b['status']} | 求解耗时 {time.time() - t0:.1f} s",
-        f"- result2.xlsx 回填: {len(report)} 个sheet | 覆盖率校验: "
-        f"{'通过' if ok else '未通过(见上方坐标)'}",
-        "",
-        "## 一、求解结果",
-        f"- 全年购电费: {res_b['obj']:.2f} 元 | 全年购电量: {res_b['buy']:.2f} kWh",
-        f"- 紧急购电总量: {chk['紧急购电总量kWh']} kWh (完美信息下应为 0)",
-        "",
-        "## 二、侧面验证（合理性）",
-        f"- 功率平衡最大绝对残差 {chk['功率平衡最大绝对残差kW']:.2e} kW, "
-        f"相对残差 {chk['功率平衡相对残差']:.2e}",
-        f"- SOC 全程在界: {chk['SOC全程在界']} | 同时充放时段数: {chk['同时充放时段数']}",
-        f"- 弃光总量: {chk['弃光总量kWh']} kWh",
-        "",
-        "## 三、侧面验证（经济性与优越性）",
-        f"- 无储能基线: {eco['无储能全年购电费(元)']} 元",
-        f"- 有储能全局优化: {eco['有储能全年购电费(元)']} 元, "
-        f"节省 {eco['节省购电费(元)']} 元 ({eco['节省比例']})",
-        f"- 逐日滚动对照: {eco['逐日滚动全年购电费(元)']} 元, "
-        f"全局优化再省 {eco['全局优化优于逐日滚动(元)']} 元",
-        "",
-        "## 四、模板回填",
-        f"- 模板窗口(2025-02-01~12-31, 334天, 与result2.xlsx回填行一致): "
-        f"购电费 {cost_win:.2f} 元 | 购电量 {buy_win:.2f} kWh",
-        f"- 弃光消纳: 无储能基线弃光 {base_spill:.2f} kWh -> 有储能 {spill_b:.2f} kWh, "
-        f"消纳率提升 {(base_spill - spill_b) / base_spill:.2%}",
-    ]
-    (OUT_R / "summary.md").write_text("\n".join(lines), encoding="utf-8")
-    print("\n".join(lines))
-    print("\n模板回填清单:", "\n".join(report) if report else "(空)")
+    t1 = time.time()
+    perm_imp = permutation_importance(rf, X[te], Y[te])
+    print(f"    置换重要性 {time.time() - t1:.1f}s")
+    comm_of = lambda i: cid.get(r2cn.get(cand[int(i)], cand[int(i)]), -1)  # noqa: E731
+    groups = [comm_of(i) for i in range(len(cand))]
+    t1 = time.time()
+    cond_imp = conditional_permutation_importance(rf, X[te], Y[te], groups)
+    print(f"    条件置换重要性 {time.time() - t1:.1f}s")
+    t1 = time.time()
+    mdi_imp = mdi_importance(X[tr], Y[tr], workers=WORKERS)
+    print(f"    MDI 重要性 {time.time() - t1:.1f}s")
+
+    tP = top3_indices(perm_imp)
+    tC = top3_indices(cond_imp)
+    tM = top3_indices(mdi_imp)
+
+    # ---------- 3. bootstrap 稳定性 ----------
+    t1 = time.time()
+    freq = bootstrap_freq(X[tr], Y[tr], B=B, seed=42, workers=WORKERS)
+    top1_freq = freq.max(axis=0)
+    print(f"[3] bootstrap {B} 次 × 50 维 {time.time() - t1:.1f}s; Top-1 频率均值 {float(top1_freq.mean()):.3f}")
+
+    # ---------- 4. 两层答案 ----------
+    rho_max = max_spearman(beer[cand], sens, cand, dims)
+    rows = []
+    for j, d in enumerate(dims):
+        rm, rmc = rho_max[d]
+        s_perm, s_cond, s_mdi = set(tP[j]), set(tC[j]), set(tM[j])
+        jac = jaccard_mean([s_perm, s_cond, s_mdi])
+        cons = community_constrained(perm_imp[:, j], comm_of)
+        names3 = [cand[i] for i in tP[j]]
+        proxies_hit = [p for p in PROXIES if p in names3]
+        clusters = [cid.get(r2cn.get(cand[i], cand[i]), -1) for i in tP[j]]
+        rows.append({
+            "dim": d,
+            "layer": assign_layer(rm, float(top1_freq[j]), jac),
+            "max|rho|": round(rm, 3),
+            "锚化合物": rmc,
+            "Top3_置换": "; ".join(cand[i] for i in tP[j]),
+            "Top3_条件置换": "; ".join(cand[i] for i in tC[j]),
+            "Top3_MDI": "; ".join(cand[i] for i in tM[j]),
+            "Jaccard均值": round(jac, 3),
+            "Top1_bootstrap频率": round(float(top1_freq[j]), 3),
+            "Top3所在簇": "/".join(str(x) for x in clusters),
+            "Top3_社区约束": "; ".join(cand[i] for i in cons),
+            "是否代理占榜": "; ".join(proxies_hit),
+        })
+    ans = pd.DataFrame(rows)
+    print("[4] 分层分布:", ans["layer"].value_counts().to_dict())
+
+    # ---------- 5. 化学合理性锚点 ----------
+    anchors = {"bitternes": "bitterness", "alcohol": "ethanol..v.v.", "acetic": "acetic_acid.g.L.",
+               "lactic": "lactic_acid.mg.L.", "acidity": "lactic_acid.mg.L."}
+    anch_rows = []
+    for d, comp in anchors.items():
+        if d in dims and comp in cand:
+            anch_rows.append({"dim": d, "期望关键化合物": comp,
+                              "命中SHAP位置(置换)": comp in [cand[i] for i in tP[dims.index(d)]]})
+    anchor_tab = pd.DataFrame(anch_rows)
+
+    # ---------- 6. 落盘 ----------
+    pd.DataFrame([{"cluster": k, "size": len(cm), "members": "; ".join(sorted(cm))}
+                  for k, cm in enumerate(comps)]
+                 ).to_csv(out_t / "Q2_共表达簇.csv", index=False, encoding="utf-8-sig")
+    sens_tab.to_csv(out_t / "Q2_阈值灵敏度.csv", index=False, encoding="utf-8-sig")
+    ans.to_csv(out_t / "Q2_Top3两层答案.csv", index=False, encoding="utf-8-sig")
+    anchor_tab.to_csv(out_t / "Q2_化学合理性锚点.csv", index=False, encoding="utf-8-sig")
+
+    # ---------- 7. golden 验收（仅比对确定性列） ----------
+    g = dl.load_golden("ans_an3_Top3两层答案.csv")
+    g = g.set_index("dim")
+    ver_rows = []
+    for j, d in enumerate(dims):
+        if d not in g.index:
+            continue
+        rho_ok = abs(ans.loc[j, "max|rho|"] - g.loc[d, "max|rho|"]) < 1e-9
+        anchor_ok = ans.loc[j, "锚化合物"] == g.loc[d, "锚化合物"]
+        pj = jaccard_mean([set(ans.loc[j, "Top3_置换"].split("; ")), set(g.loc[d, "Top3_Perm"].split("; "))])
+        mj = jaccard_mean([set(ans.loc[j, "Top3_MDI"].split("; ")), set(g.loc[d, "Top3_MDI"].split("; "))])
+        ver_rows.append({"dim": d, "rho一致": rho_ok, "锚化合物一致": anchor_ok,
+                         "Perm_Jaccard": round(pj, 3), "MDI_Jaccard": round(mj, 3)})
+    ver = pd.DataFrame(ver_rows)
+    ver.to_csv(out_t / "Q2_验收对照.csv", index=False, encoding="utf-8-sig")
+    n50 = len(ver)
+    print(f"[7] golden 验收（{n50} 维）: max|rho| 一致 {int(ver['rho一致'].sum())}/{n50}, "
+          f"锚化合物一致 {int(ver['锚化合物一致'].sum())}/{n50}, "
+          f"Perm Top3 完全相同 {int((ver['Perm_Jaccard'] == 1).sum())}/{n50}, "
+          f"MDI Top3 完全相同 {int((ver['MDI_Jaccard'] == 1).sum())}/{n50}")
+
+    # ---------- 8. 图 ----------
+    plt.rcParams["font.sans-serif"] = ["Microsoft YaHei", "SimHei"]
+    plt.rcParams["axes.unicode_minus"] = False
+    fig, axes = plt.subplots(1, 2, figsize=(11, 4))
+    axes[0].bar([str(t) for t in sens_tab["阈值"]], sens_tab["边数"], color="#4C72B0")
+    axes[0].set_title("不同阈值下的共表达边数")
+    axes[0].set_xlabel("|ρ| 阈值")
+    axes[0].set_ylabel("边数")
+    axes[1].hist(top1_freq, bins=15, color="#55A868", edgecolor="white")
+    axes[1].axvline(0.7, color="red", ls="--", lw=1)
+    axes[1].set_title(f"各维 Top-1 bootstrap 入选频率（B={B}）")
+    axes[1].set_xlabel("入选频率")
+    axes[1].set_ylabel("维度数")
+    fig.tight_layout()
+    fig.savefig(out_f / "Q2_网络与稳定性.png", dpi=150)
+    plt.close(fig)
+
+    (out_r / "summary.md").write_text(
+        "# 问题2 求解摘要\n\n"
+        f"- 共表达网络：|ρ|≥0.7 边 {len(edges)}（剔除派生端点 {n_edges_cand}），社区 {len(comps)}（连通分量）\n"
+        f"- RF(226) 70/30 R² = {r2:.4f}\n"
+        f"- 三法归因：置换 / 条件置换（社区块）/ 单维 MDI；Jaccard 均值 {float(ans['Jaccard均值'].mean()):.3f}\n"
+        f"- bootstrap B={B} Top-1 频率均值 {float(top1_freq.mean()):.3f}\n"
+        f"- 置信分层：{ans['layer'].value_counts().to_dict()}\n"
+        f"- golden 验收：max|rho| {int(ver['rho一致'].sum())}/{n50}，锚化合物 {int(ver['锚化合物一致'].sum())}/{n50}\n"
+        f"- 总耗时 {time.time() - t0:.1f}s\n",
+        encoding="utf-8",
+    )
+    print(f"[8] 总耗时 {time.time() - t0:.1f}s；产物目录 {out_t}")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

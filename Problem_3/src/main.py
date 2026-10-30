@@ -1,329 +1,341 @@
 # -*- coding: utf-8 -*-
-"""问题3 主流程: 取数(电价/实际负载光伏/四时点预报) -> MPC滚动+日前对照+频率实验
-   + 校正强度q扫描 -> 验证 -> 回填 -> 图表
-运行: python main.py [--fast(跳过频率实验)] [--freq-sample N] [--q 0.6(单点校正)]
-      [--check(双求解器单阶段隔离对照)]"""
+"""Q3 主流程：口径自检 → 派生列校准(关1) → 模块稳定性 → 生成器对照(关2/3) → 投影消融
+→ 超参灵敏度 → 模块B收缩 → 模块C三门槛 → 联合约束迁移 → 感官画像 → 落盘 + golden 验收。
+"""
+from __future__ import annotations
+
 import sys
 import time
-import re
 from pathlib import Path
 
 import matplotlib
+
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+import numpy as np
 import pandas as pd
+from scipy.spatial.distance import pdist
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-import concurrent.futures as cf
-from algorithm import (DATE_KEYS, Q2_PERFECT_COST, UPDATES, build_fc_stats,
-                       build_virtual_fc, calibrate_shift, fc_series, fill_wide3,
-                       make_date_tables, robust_adj, run_chain, set_fc_shift,
-                       validate, verify_alignment, verify_fill3)
-from model import DT, E0
+ROOT = Path(__file__).resolve().parents[2]  # = MathorCup_2026
+sys.path.insert(0, str(ROOT / "Shared_Utils"))
+import data_loader as dl  # noqa: E402
+from algorithm import (  # noqa: E402
+    bootstrap_stability, defect_exceed, diversity, edge_real_ref,
+    gen_copula_corrected, migrate, module_edges, struct_fidelity,
+)
+from model import (  # noqa: E402
+    DEF_THR, DERIVED, derived_col_lists, fit_sensory_scorer, gate3_over,
+    gen_bootstrap, gen_copula_gaussian, gen_indep_marginals, gen_pca_gaussian,
+    make_blocks, project, recompute_derived,
+)
 
-ROOT = Path(__file__).resolve().parents[2]
-PROC = ROOT / "Problem_2" / "data" / "processed"
-OUT_T = ROOT / "Problem_3" / "outputs" / "tables"
-OUT_F = ROOT / "Problem_3" / "outputs" / "figures"
-OUT_R = ROOT / "Problem_3" / "outputs" / "report"
-TPL = next((p for p in (ROOT / "Shared_Utils" / "data" / "raw" / "附件5" / "result3.xlsx",
-                        ROOT / "Material" / "附件" / "附件5" / "result3.xlsx")
-            if p.exists()), None)
-for d in (OUT_T, OUT_F, OUT_R):
-    d.mkdir(parents=True, exist_ok=True)
-plt.rcParams.update({"font.sans-serif": ["SimHei", "Microsoft YaHei"],
-                     "axes.unicode_minus": False, "axes.grid": True, "grid.alpha": 0.3,
-                     "savefig.dpi": 200, "axes.spines.top": False, "axes.spines.right": False})
+CALIB_T = {"acids_sum": 0.969, "esters_sum": 0.801, "sulfur_sum": 0.739,
+           "aroma_hops_sum": 0.764, "kcalperc": 0.581}
+STYLE = "Tripel"
+BASE = "Pils/Lager"
+GATE3_LIMIT = {"X2.3.butanedione": 0.564, "DMS": 0.993, "X4VG": 0.1}
 
 
-def pick_col(df, keys):
-    for k in keys:
-        for c in df.columns:
-            if k in str(c):
-                return c
-    return None
+def unmojibake(s: str) -> str:
+    try:
+        return s.encode("latin1").decode("utf8")
+    except Exception:
+        return s
 
 
-def load_price():
-    df = pd.read_excel(PROC / "附件1_10min对齐.xlsx")
-    return df[pick_col(df, ["电价"])].astype(float).tolist()
-
-
-def load_actual():
-    """附件2双sheet直读: 实际负载/光伏 (D,144)"""
-    raw = ROOT / "Problem_2" / "data" / "raw" / "附件2.xlsx"
-
-    def parse(sn):
-        df = pd.read_excel(raw, sheet_name=sn, header=0)
-        df = df.rename(columns={df.columns[0]: "日期"})
-        df["日期"] = pd.to_datetime(df["日期"])
-        df = df.sort_values("日期")
-        return (df["日期"].dt.strftime("%Y-%m-%d").tolist(),
-                df.drop(columns=["日期"]).astype(float).to_numpy().tolist())
-    sheets = pd.ExcelFile(raw).sheet_names
-    dates, L = parse(next(s for s in sheets if any(k in s for k in ("负荷", "负载"))))
-    PV = parse(next(s for s in sheets if any(k in s for k in ("光伏", "发电"))))[1]
-    return L, PV, dates
-
-
-def load_fc():
-    """附件3原始直读: 列布局=[日期(稀疏,需ffill), 预报时刻, 预报1小时..预报24小时]。
-    严禁使用processed'附件3_10min宽表'——它经long_to_10min在发布时点之间线性插值,
-    按行覆盖后留下XX:50行 ≈ 0.86·本次发布 + 0.14·下次发布(lead指向6h后时段),
-    日出/日落爬坡段系统性失真(RMSE地板700kW、日出边沿-6h假错位均源于此)"""
-    df = pd.read_excel(ROOT / "Problem_3" / "data" / "raw" / "附件3.xlsx", header=0)
-    cols = [str(c) for c in df.columns]
-    print(f"附件3原始列名({len(cols)}列): {cols[:4]} ... {cols[-2:]}")
-
-    def lead_no(c):
-        m = re.search(r"预报\s*(\d+)\s*小时", c)
-        return int(m.group(1)) if m else None
-
-    cand = [(lead_no(c), c) for c in cols]
-    lead_cols = [c for n, c in sorted((x for x in cand if x[0] is not None),
-                                      key=lambda x: x[0])]
-    if len(lead_cols) != 24:
-        lead_cols = cols[2:2 + 24]
-        print(f"[load_fc] '预报k小时'正则识别到{len(lead_cols)}列, "
-              f"退回位置法取第3~26列作为lead1~24")
-    date = pd.to_datetime(df.iloc[:, 0].ffill())
-    hh = pd.to_numeric(df.iloc[:, 1].astype(str).str.extract(r"(\d{1,2})")[0],
-                       errors="coerce")
-    fcmap = {}
-    for i in range(len(df)):
-        H = hh.iloc[i]
-        if pd.isna(H) or int(H) not in (0, 6, 12, 18):
-            continue
-        leads = [float(df[c].iloc[i]) for c in lead_cols]
-        fcmap.setdefault(date.iloc[i].strftime("%Y-%m-%d"), {})[int(H)] = leads
-    print(f"附件3预报(原始直读): {len(fcmap)} 天 × "
-          f"{sorted({H for v in fcmap.values() for H in v})} 时点发布 | lead列数 {len(lead_cols)}")
-    return fcmap
-
-
-_G = {}
-
-
-def _init(cc, LL, PP, FF, DD, VV, AA):
-    _G.update(c=cc, L=LL, PV=PP, fc=FF, dates=DD, vmap=VV, fadj=AA)
-
-
-def _work(item):
-    name, sch, idxs, use_v, qkey = item
-    fadj = _G["fadj"].get(qkey) if qkey is not None else None
-    return name, run_chain(_G["c"], _G["L"], _G["PV"], _G["fc"], _G["dates"],
-                           idxs, sch, vmap=_G["vmap"] if use_v else None,
-                           fadj=fadj)
-
-
-def main():
+def main() -> int:
     t0 = time.time()
-    fast = "--fast" in sys.argv
-    n_smp = 60
-    if "--freq-sample" in sys.argv:
-        n_smp = int(sys.argv[sys.argv.index("--freq-sample") + 1])
-    c = load_price()
-    L, PV, dates = load_actual()
-    fcmap = load_fc()
-    D = len(dates)
-    print(f"数据: {D} 天 ({dates[0]} ~ {dates[-1]})")
+    out_t = dl.out_dir(3, "tables")
+    out_f = dl.out_dir(3, "figures")
+    out_r = dl.out_dir(3, "report")
 
-    smap = calibrate_shift(fcmap, PV, dates)
-    set_fc_shift(smap)
-    med = verify_alignment(fcmap, PV, dates)
-    if abs(med) > 1:
-        raise SystemExit("[对齐门禁] 校准后日出边沿仍不齐, 口径未定, 拒绝求解")
+    beer = dl.load_beer()
+    corr = dl.load_compound_corr()
+    sens = dl.load_sensory()
+    chem = [c for c in beer.columns if c not in dl.META_COLS]
+    cand = [c for c in chem if c not in DERIVED]
+    dims = [c for c in sens.columns if c not in dl.META_COLS]
+    Y = sens[dims].to_numpy()
+    styles = beer["tasting_category_fine"].to_numpy()
+    m_tripel = styles == STYLE
+    m_base = styles == BASE
+    m_faro = styles == "Faro"
+    assert m_tripel.sum() == 28 and m_faro.sum() == 3 and m_base.sum() > 0
+    print(f"[1] 口径: Tripel {int(m_tripel.sum())}, Faro {int(m_faro.sum())}, {BASE} {int(m_base.sum())}")
 
-    bias, std, errs = build_fc_stats(fcmap, PV, dates)
-    for H in (0, 6, 12, 18):
-        ks = [k for (h, k) in bias if h == H]
-        if ks:
-            print(f"[预报诊断] 发布时{H}(shift{smap[H]:+d}): 平均偏差 "
-                  f"{sum(bias[H, k] for k in ks) / len(ks):+.1f} kW | 平均标准差 "
-                  f"{sum(std[H, k] for k in ks) / len(ks):.1f} kW | 样本lead数 {len(ks)}")
-    qs = (0.5, 0.6, 0.7, 0.8, 0.9)
-    if "--q" in sys.argv:
-        qs = (float(sys.argv[sys.argv.index("--q") + 1]),)
-    fadj_multi = {q: robust_adj(errs, q_plan=q, q_adj=q) for q in qs}
-    print(f"[校正强度q扫描] q∈{qs}, 经验确定最优校正强度(报童理论仅给出点估计)")
+    # ---------- 命名桥（2.csv 化学名 → 1.csv 列名） ----------
+    thr = dl.load_excel("8.xlsx", "Sensory thresholds")
+    cn = thr["chemical_name"].astype(str).map(unmojibake)
+    r2cn = dict(zip(thr["field_name_R"].astype(str), cn))
+    cn2r = {}
+    for r, c in zip(thr["field_name_R"].astype(str), cn):
+        cn2r.setdefault(c, r)
+    name_to_cand = {name: r for name, r in cn2r.items() if r in cand}
+    derived_cn = {r2cn[d] for d in DERIVED if d in r2cn}
 
-    if "--check" in sys.argv:
-        from model import build_stage, solve as psolve, solve_stage
-        d, pv0 = 0, fc_series(fcmap, dates[0], 0)
-        s1 = solve_stage(c, L[d], pv0, e_init=E0, mode="plan")
-        st1, ov1 = psolve(build_stage(c, L[d], pv0, e_init=E0, mode="plan")[0])
-        r1 = abs(s1["obj"] - ov1) / max(1.0, abs(ov1))
-        pv6 = fc_series(fcmap, dates[0], 6, 36)
-        s2 = solve_stage(c[36:], L[d][36:], pv6, plan=s1["G"][36:],
-                         e_init=s1["E"][37], mode="adj")
-        st2, ov2 = psolve(build_stage(c[36:], L[d][36:], pv6,
-                                      plan=s1["G"][36:], e_init=s1["E"][37],
-                                      mode="adj")[0])
-        r2 = abs(s2["obj"] - ov2) / max(1.0, abs(ov2))
-        print(f"[双求解器单阶段隔离对照] plan段 {r1:.2e} | adj段 {r2:.2e} (应<1e-6)")
+    # ---------- 2. 派生列校准（关1） ----------
+    ester, sulf, hop = derived_col_lists(cand, beer)
+    rc = recompute_derived(beer, ester, sulf, hop)
+    calib = pd.DataFrame([
+        {"派生列": c, "重算vs存值corr": round(float(beer.loc[beer[c].notna() & rc[c].notna(), c].corr(rc.loc[beer[c].notna() & rc[c].notna(), c])), 3),
+         "基准": CALIB_T[c]} for c in DERIVED])
+    calib.to_csv(out_t / "Q3_派生列校准.csv", index=False, encoding="utf-8-sig")
+    print(f"[2] 关1 公式校准 corr: {calib['重算vs存值corr'].to_list()}（基准 0.969/0.801/…）")
 
-    vmap = None if fast else build_virtual_fc(PV, dates, errs)
-    full = list(range(D))
-    chains = [("B", UPDATES, full, False, None),
-              ("A", (0,), full, False, None),
-              ("A2", (0,), full, False, None)]
-    for q in qs:
-        chains.append((f"AQ{int(q * 10):02d}", (0,), full, False, q))
-        chains.append((f"BQ{int(q * 10):02d}", UPDATES, full, False, q))
-    if not fast:
-        step = max(1, D // n_smp)
-        sample = list(range(0, D, step))
-        chains += [("F1", (0,), sample, False, None),
-                   ("F4", UPDATES, sample, False, None),
-                   ("F6", tuple(range(0, 24, 4)), sample, False, None),
-                   ("F12", tuple(range(0, 24, 2)), sample, False, None),
-                   ("F24", tuple(range(24)), sample, False, None),
-                   ("V6", tuple(range(0, 24, 4)), sample, True, None),
-                   ("V12", tuple(range(0, 24, 2)), sample, True, None),
-                   ("V24", tuple(range(24)), sample, True, None)]
-    with cf.ProcessPoolExecutor(initializer=_init,
-                                initargs=(c, L, PV, fcmap, dates, vmap,
-                                          fadj_multi)) as ex:
-        out = dict(ex.map(_work, chains))
-    cost = {k: sum(r["cost"] for r in out[k]) for k in out}
-    cost_b, cost_a = cost["B"], cost["A"]
-    best_key = min((k for k in cost if not k.startswith(("F", "V", "A2"))),
-                   key=lambda k: cost[k])
-    days_b = out[best_key]
-    days_a = out["A"]
-    print(f"[提交策略] 全链最低成本: {best_key} = {cost[best_key]:.2f} 元")
-    print(f"[校正强度q扫描] " + " | ".join(
-        f"q={q}: A={cost[f'AQ{int(q * 10):02d}']:.2f} "
-        f"B={cost[f'BQ{int(q * 10):02d}']:.2f}" for q in qs))
-    print(f"求解完成: {time.time() - t0:.1f} s (含{len(chains)}条并发链)")
+    # ---------- 3. 模块 + bootstrap 稳定性 ----------
+    edges = module_edges(corr, name_to_cand, derived_cn)
+    Xc = beer[cand].fillna(beer[cand].median())  # 生成器输入口径：中位数填补（同 an4/an6）
+    Xt = Xc[m_tripel].reset_index(drop=True)
+    real_ref = edge_real_ref(Xt, edges)
+    freq = bootstrap_stability(Xc, edges, B=200)
+    stab = pd.DataFrame([{"edge": f"{a}<->{b}", "freq": round(v, 3)} for (a, b), v in freq.items()])
+    stab.to_csv(out_t / "Q3_模块稳定性.csv", index=False, encoding="utf-8-sig")
+    freq_mean = float(np.mean(list(freq.values())))
+    print(f"[3] 模块 {len(edges)} 条边，bootstrap 稳定度均值 {freq_mean:.3f}")
 
-    freq, vfreq = {}, {}
-    if not fast:
-        fmap = {"F1": "仅0:00(日前)", "F4": "4次(0/6/12/18)", "F6": "6次(每4h)",
-                "F12": "12次(每2h)", "F24": "24次(每1h)"}
-        for k, name in fmap.items():
-            freq[name] = sum(r["cost"] for r in out[k]) / len(out[k])
-            print(f"[频率实验·仅重优化] {name}: 样本{len(out[k])}天日均 {freq[name]:.2f} 元")
-        for k, name in (("V6", "6次(每4h)"), ("V12", "12次(每2h)"), ("V24", "24次(每1h)")):
-            vfreq[name] = sum(r["cost"] for r in out[k]) / len(out[k])
-            print(f"[频率实验·理想发布(完全信息上界)] {name}: 样本{len(out[k])}天日均 {vfreq[name]:.2f} 元")
-    d_aa = abs(cost["A"] - cost["A2"]) / max(1.0, cost["A"])
-    print(f"[自洽检查] A vs A2 重复链相对差 {d_aa:.2e} (并发确定性, 应=0)")
+    # ---------- 4. 生成器对照（关2/关3） ----------
+    floors = {c: float(beer[c].dropna().value_counts().index[0]) for c in cand
+              if len(beer[c].dropna().value_counts()) and beer[c].dropna().value_counts().iloc[0] >= 30
+              and beer[c].nunique() > 5}
+    gens = {
+        "PCA高斯": gen_pca_gaussian(Xc, m_tripel),
+        "风格自助+抖动": gen_bootstrap(Xc, m_tripel),
+        "独立边缘(负对照)": gen_indep_marginals(Xc, m_tripel),
+        "Copula因子(主)": gen_copula_gaussian(Xc, m_tripel),
+        "Copula+模块C校正": gen_copula_corrected(Xc, m_tripel, edges, freq),
+    }
+    gen_rows, proj_cache = [], {}
+    for name, gdf in gens.items():
+        p = project(gdf, m_tripel, Xc, floors, ester, sulf, hop, "full")
+        proj_cache[name] = p
+        g3 = gate3_over(p)
+        gen_rows.append({"生成器": name, "双乙酰中位": round(float(p["X2.3.butanedione"].median()), 3),
+                         "DMS超标": g3.get("DMS", np.nan), "4VG超标": g3.get("X4VG", np.nan),
+                         "结构失真|Δρ|": round(struct_fidelity(p, edges, real_ref), 4)})
+    gen_tab = pd.DataFrame(gen_rows)
+    gen_tab.to_csv(out_t / "Q3_生成器对照.csv", index=False, encoding="utf-8-sig")
+    print(f"[4] 生成器对照: 独立边缘|Δρ| {gen_tab.iloc[2]['结构失真|Δρ|']} > PCA {gen_tab.iloc[0]['结构失真|Δρ|']}"
+          f"（负对照应最差）；Copula {gen_tab.iloc[3]['结构失真|Δρ|']}")
 
-    chk = validate(days_b, c, L, PV, fcmap, dates)
-    report = fill_wide3(TPL, OUT_T / "result3.xlsx", days_b, dates) if TPL else []
-    ok = verify_fill3(OUT_T / "result3.xlsx", dates) if TPL else None
+    # ---------- 5. 投影逐级消融 ----------
+    abl_rows = []
+    for name in ("PCA高斯", "Copula因子(主)"):
+        for stage in ("none", "floors", "envelope", "full"):
+            p = project(gens[name], m_tripel, Xc, floors, ester, sulf, hop, stage)
+            g3 = gate3_over(p)
+            abl_rows.append({"生成器": name, "投影": stage,
+                             "双乙酰中位": round(float(p["X2.3.butanedione"].median()), 3),
+                             "DMS超标": g3.get("DMS", np.nan),
+                             "双乙酰超标": g3.get("X2.3.butanedione", np.nan),
+                             "4VG超标": g3.get("X4VG", np.nan)})
+    abl_tab = pd.DataFrame(abl_rows)
+    abl_tab.to_csv(out_t / "Q3_投影消融.csv", index=False, encoding="utf-8-sig")
+    print("[5] 投影消融 2×4 档完成（full 级缺陷封顶应为决定性一级）")
 
-    rows = []
-    for rec, dstr in zip(days_b, dates):
-        rows.append([dstr, round(rec["cost"], 2), round(rec["buy"], 2),
-                     round(rec["emer_kwh"], 4), round(rec["spill"] * DT, 2)])
-    daily = pd.DataFrame(rows, columns=["日期", "结算费用(元)", "调整购电量kWh",
-                                        "紧急购电量kWh", "弃光电量kWh"])
-    daily.to_csv(OUT_T / "daily_summary_q3.csv", index=False, encoding="utf-8-sig")
-    r1, r2, r3 = [], [], []
-    for key in DATE_KEYS:
-        tb = make_date_tables(days_b[dates.index(key)], c, dates.index(key))
-        for lab, v in tb["slots_p"].items():
-            r1.append([key, lab, round(v, 4), round(tb["slots_a"][lab], 4)])
-        for lab, (ch, dis) in tb["blocks"].items():
-            r2.append([key, lab, round(ch, 4), round(dis, 4)])
-        r2.append([key, "0:00储电量", round(tb["e0"], 4), ""])
-        r2.append([key, "24:00储电量", round(tb["e24"], 4), ""])
-        for lab, v in tb["t3"]:
-            if v > 0:
-                r3.append([key, lab, v])
-        if not any(x[0] == key for x in r3):
-            r3.append([key, "无", 0.0])
-    pd.DataFrame(r1, columns=["日期", "时间段", "计划购电量kWh", "调整购电量kWh"]).to_csv(
-        OUT_T / "table1_4dates.csv", index=False, encoding="utf-8-sig")
-    pd.DataFrame(r2, columns=["日期", "时间段/项目", "充电量kWh", "放电量kWh"]).to_csv(
-        OUT_T / "table2_4dates.csv", index=False, encoding="utf-8-sig")
-    pd.DataFrame(r3, columns=["日期", "时间段", "紧急购电量kWh"]).to_csv(
-        OUT_T / "table3_4dates.csv", index=False, encoding="utf-8-sig")
+    # ---------- 6. 超参灵敏度（k × λ，PCA 高斯） ----------
+    sens_rows = []
+    for k in (5, 10, 20):
+        for lam in (0.0, 0.5, 1.0):
+            g = project(gen_pca_gaussian(Xc, m_tripel, k=k, lam=lam), m_tripel, Xc, floors, ester, sulf, hop, "full")
+            g3 = gate3_over(g)
+            dev = abs(float(g["ethanol..v.v."].median()) - float(Xc.loc[m_tripel, "ethanol..v.v."].median()))
+            pass3 = all(g3[c] <= GATE3_LIMIT[c] for c in g3)
+            sens_rows.append({"k": k, "λ": lam, "乙醇偏差": round(dev, 3),
+                              "DMS超标": g3.get("DMS", np.nan), "关3达标": pass3})
+    sens_tab = pd.DataFrame(sens_rows)
+    sens_tab.to_csv(out_t / "Q3_超参灵敏度.csv", index=False, encoding="utf-8-sig")
+    print("[6] 超参灵敏度 3×3 完成")
 
-    fig, ax = plt.subplots(figsize=(8, 4.4))
-    names = ["问题2完美信息下界", "朴素MPC(B)", "朴素日前(A)", f"提交策略({best_key})"]
-    vals = [Q2_PERFECT_COST, cost_b, cost_a, cost[best_key]]
-    bars = ax.bar(names, vals, color=["#9aa0a6", "#4c72b0", "#d62728", "#55a868"],
-                  width=0.55)
-    ax.bar_label(bars, fmt="%.0f 元", fontsize=9)
-    ax.set_ylabel("全年结算费用 (元)")
-    ax.set_title("图1 成本阶梯: 完美信息 ≤ MPC ≤ 日前 + 提交策略")
-    fig.tight_layout(); fig.savefig(OUT_F / "fig1_cost_ladder.png"); plt.close(fig)
+    # ---------- 7. 模块 B：自适应收缩（Faro n=3） ----------
+    b_rows = []
+    for arm, lam in (("固定 0.7/0.3", 0.7), ("自适应 w_s=n_s/(n_s+12)", 3 / 15)):
+        devs_e, devs_d, divs = [], [], []
+        for sd in (1, 2, 3):
+            g = gen_pca_gaussian(Xc, m_faro, n=200, seed=sd, k=10, lam=lam)
+            g = project(g, m_faro, Xc, floors, ester, sulf, hop, "full")  # 口径同 an6：投影后再量偏差
+            devs_e.append(abs(float(g["ethanol..v.v."].median()) - float(Xc.loc[m_faro, "ethanol..v.v."].median())))
+            devs_d.append(abs(float(g["X2.3.butanedione"].median()) - float(Xc.loc[m_faro, "X2.3.butanedione"].median())))
+            divs.append(diversity(g[cand], Xc[cand]))
+        b_rows.append({"臂": arm, "w": round(lam, 3), "乙醇中位|Δ|均值": round(float(np.mean(devs_e)), 3),
+                       "双乙酰中位|Δ|均值": round(float(np.mean(devs_d)), 3),
+                       "多样性均值": round(float(np.mean(divs)), 3)})
+    b_tab = pd.DataFrame(b_rows)
+    b_tab.to_csv(out_t / "Q3_模块B收缩.csv", index=False, encoding="utf-8-sig")
+    print("[7] 模块B 固定 vs 自适应收缩完成")
 
-    fig, ax = plt.subplots(figsize=(7, 4))
-    qxs = list(qs)
-    ax.plot(qxs, [cost[f"AQ{int(q * 10):02d}"] / 1e6 for q in qxs], "o-",
-            label="日前A(q)")
-    ax.plot(qxs, [cost[f"BQ{int(q * 10):02d}"] / 1e6 for q in qxs], "s-",
-            label="MPC-B(q)")
-    ax.set_xlabel("校正分位 q"); ax.set_ylabel("全年成本 (百万元)")
-    ax.set_title("图4 校正强度q敏感性: 经验最优q*")
-    ax.legend(frameon=False, fontsize=8)
-    fig.tight_layout(); fig.savefig(OUT_F / "fig4_q_sweep.png"); plt.close(fig)
+    # ---------- 8. 模块 C 三门槛（允许负结果，如实报告） ----------
+    p_bare = proj_cache["Copula因子(主)"]
+    p_corr = proj_cache["Copula+模块C校正"]
+    g1_bare = struct_fidelity(p_bare, edges, real_ref)
+    g1_corr = struct_fidelity(p_corr, edges, real_ref)
+    zmu = Xc[cand].mean()
+    zsd = Xc[cand].std() + 1e-9
 
-    if freq:
-        fig, ax = plt.subplots(figsize=(8, 4.2))
-        xs = [1, 4, 6, 12, 24]
-        ys1 = [freq[k] for k in ("仅0:00(日前)", "4次(0/6/12/18)", "6次(每4h)",
-                                 "12次(每2h)", "24次(每1h)")]
-        ax.plot(xs, ys1, "o-", color="#4c72b0", label="仅加密重优化(预报仍4次发布)")
-        if vfreq:
-            ys2 = [ys1[0], ys1[1], vfreq["6次(每4h)"], vfreq["12次(每2h)"],
-                   vfreq["24次(每1h)"]]
-            ax.plot(xs, ys2, "s--", color="#dd8452", label="加密预报发布·理想信息上界")
-        ax.set_xscale("log", base=2)
-        ax.set_xlabel("每日更新/发布次数 (log2)")
-        ax.set_ylabel("样本日均结算费用 (元)")
-        ax.set_title("图2 更新频率双曲线: 重优化价值 vs 新信息价值")
-        ax.legend(frameon=False, fontsize=8)
-        fig.tight_layout(); fig.savefig(OUT_F / "fig2_freq_value.png"); plt.close(fig)
+    def nearest_dist(df):
+        Zs = ((df[cand] - zmu) / zsd).fillna(0).to_numpy()
+        Zr = ((Xt[cand] - zmu) / zsd).fillna(0).to_numpy()
+        d = np.linalg.norm(Zs[:, None, :] - Zr[None, :, :], axis=2)
+        return float(d.min(axis=1).mean())
 
-    fig, ax = plt.subplots(figsize=(11, 4.2))
-    for key in DATE_KEYS:
-        rec = days_b[dates.index(key)]
-        ax.plot(rec["E"], label=key)
-    ax.axhline(1200, ls="--", lw=0.8, color="k")
-    ax.axhline(10800, ls="--", lw=0.8, color="k")
-    ax.set_xlabel("10min 时段"); ax.set_ylabel("储电量 (kWh)")
-    ax.set_title("图3 指定日期 SOC 轨迹"); ax.legend(frameon=False, fontsize=8)
-    fig.tight_layout(); fig.savefig(OUT_F / "fig3_soc_dates.png"); plt.close(fig)
+    rep_bare = float((pdist(((p_bare[cand] - zmu) / zsd).fillna(0).to_numpy()) < 1e-4).mean())
+    rep_corr = float((pdist(((p_corr[cand] - zmu) / zsd).fillna(0).to_numpy()) < 1e-4).mean())
+    nd_bare, nd_corr = nearest_dist(p_bare), nearest_dist(p_corr)
+    c_tab = pd.DataFrame([
+        {"检验": "① 结构|Δρ| 相对裸生成改善", "校正": round(g1_corr, 4), "裸": round(g1_bare, 4),
+         "依据": "校正≤min(裸,0.1697)", "结果": "PASS" if g1_corr <= min(g1_bare, 0.1697) else "FAIL"},
+        {"检验": "② 最近真实样本距离不上升", "校正": round(nd_corr, 4), "裸": round(nd_bare, 4),
+         "依据": "校正≤裸", "结果": "PASS" if nd_corr <= nd_bare else "FAIL"},
+        {"检验": "③ 重复率不上升", "校正": round(rep_corr, 4), "裸": round(rep_bare, 4),
+         "依据": "校正≤裸", "结果": "PASS" if rep_corr <= rep_bare else "FAIL"},
+    ])
+    c_tab.to_csv(out_t / "Q3_模块C检验.csv", index=False, encoding="utf-8-sig")
+    c_res = str(c_tab["结果"].to_list())
+    print(f"[8] 模块C 三门槛: {c_res}（任一 FAIL 即按方案回退 PCA 基线并如实报告）")
 
-    lines = [
-        "# 问题3 求解摘要（闭环：建模 → 求解 → 结果分析含侧面验证）",
-        "",
-        f"- 数据: {D} 天 | MPC状态: 完成 | 总耗时 {time.time() - t0:.1f} s",
-        f"- result3.xlsx 回填: {len(report)} 个sheet | 覆盖率校验: "
-        f"{'通过' if ok else '未通过/未做'}",
-        "",
-        "## 一、成本阶梯与风险校正价值(创新点核心)",
-        f"- 问题2完美信息下界: {Q2_PERFECT_COST:.2f} 元",
-        f"- 朴素日前A: {cost_a:.2f} | 朴素MPC(B): {cost_b:.2f} "
-        f"(滚动更新信息价值 {cost_a - cost_b:.2f} 元)",
-        f"- 提交策略: {best_key} = {cost[best_key]:.2f} 元 "
-        f"(较朴素日前省 {cost_a - cost[best_key]:.2f} 元)",
-        f"- 校正强度q扫描: " + " | ".join(
-            f"q={q}: A={cost[f'AQ{int(q * 10):02d}']:.2f} "
-            f"B={cost[f'BQ{int(q * 10):02d}']:.2f}" for q in qs),
-        "",
-        "## 二、侧面验证",
-        f"- 执行平衡最大绝对残差 {chk['执行平衡最大绝对残差kW']:.2e} kW, "
-        f"相对残差 {chk['执行平衡相对残差']:.2e}",
-        f"- SOC全程在界: {chk['SOC全程在界']} | 同时充放时段数: {chk['同时充放时段数']}",
-        f"- 紧急购电: {chk['紧急购电总量kWh']} kWh / {chk['紧急购电时段数']} 时段; "
-        f"Top20%预报偏差时段承载 {chk['Top20%偏差时段承载紧急电量占比']:.1%}",
+    # ---------- 9. 迁移：Pils/Lager → Tripel（必保 A：联合约束投影） ----------
+    base_z = Xc[m_base].median().to_numpy()
+    mu_tripel = Xc[m_tripel].mean().to_numpy()
+    feat_idx = {c: i for i, c in enumerate(cand)}
+    z_after = migrate(base_z, mu_tripel, feat_idx)
+    base_df = pd.DataFrame([base_z], columns=cand)
+    after_df = pd.DataFrame([z_after], columns=cand)
+    after_df[list(DERIVED)] = recompute_derived(after_df, ester, sulf, hop).to_numpy()
+    base_df[list(DERIVED)] = recompute_derived(base_df, ester, sulf, hop).to_numpy()
+    mig_rows = []
+    for c in cand + list(DERIVED):
+        is_def = c in DEF_THR or c == "X.E..2.nonenal"
+        mig_rows.append({"name": c, "is_defect": is_def,
+                         "base": round(float(base_df[c].iloc[0]), 4),
+                         "after": round(float(after_df[c].iloc[0]), 4),
+                         "delta": round(float(after_df[c].iloc[0] - base_df[c].iloc[0]), 4)})
+    mig = pd.DataFrame(mig_rows)
+    mig.to_csv(out_t / "Q3_迁移对照.csv", index=False, encoding="utf-8-sig")
+    e_base = defect_exceed(base_df)
+    e_after = defect_exceed(after_df)
+    e_base_s = str({k: round(v, 3) for k, v in e_base.items()})
+    e_after_s = str({k: round(v, 3) for k, v in e_after.items()})
+    mig_ok = all(e_after.get(k, 0.0) <= e_base.get(k, 0.0) + 1e-9 for k in e_base)
+    print(f"[9] 迁移: 基酒缺陷 E {e_base_s} → 迁移后 {e_after_s}；逐项 E≤基酒 达成 = {mig_ok}")
+
+    # ---------- 10. 感官画像（调用 Q1 画像器） ----------
+    miss_cols = [c for c in cand if beer[c].isna().any()]
+    floor_cols = list(dl.load_clean_floor_cols()["col"])
+    X3 = make_blocks(beer, cand, beer, miss_cols, floor_cols)
+    scorer = fit_sensory_scorer(X3, Y)
+
+    def to06(z):
+        lo, hi = np.percentile(Y, [5, 95], axis=0)
+        return np.clip(0.5 + (z - lo) / (hi - lo) * 5.0, 0, 6)
+
+    real_img = to06(scorer.predict(X3.to_numpy())).mean(axis=0)
+    gen_blocks = make_blocks(beer, cand, proj_cache["Copula因子(主)"], miss_cols, floor_cols)
+    gen_img = to06(scorer.predict(gen_blocks.to_numpy())).mean(axis=0)
+    img = pd.DataFrame({"dim": dims, "真实Tripel画像": real_img.round(2), "生成Tripel画像": gen_img.round(2)})
+    img.to_csv(out_t / "Q3_感官画像.csv", index=False, encoding="utf-8-sig")
+    img_diff = float(np.abs(gen_img - real_img).mean())
+    print(f"[10] 感官画像: 50 维，生成与真实平均差 {img_diff:.2f} 分（0–6）")
+
+    # ---------- 11. 生成谱交付 ----------
+    gen_deliver = proj_cache["Copula因子(主)"].copy()
+    gen_deliver.insert(0, "gen_id", [f"gen_tripel_{i:02d}" for i in range(1, len(gen_deliver) + 1)])
+    gen_deliver.insert(0, "style", STYLE)
+    gen_deliver.to_csv(out_t / "Q3_生成谱_20条.csv", index=False, encoding="utf-8-sig")
+
+    # ---------- 12. golden 验收 ----------
+    ver_rows = [
+        {"指标": "负对照|Δρ| > PCA|Δρ|", "我们": f"{gen_tab.iloc[2]['结构失真|Δρ|']} > {gen_tab.iloc[0]['结构失真|Δρ|']}",
+         "golden": "0.561 > 0.154", "偏差": str(gen_tab.iloc[2]['结构失真|Δρ|'] > gen_tab.iloc[0]['结构失真|Δρ|'])},
+        {"指标": "Copula |Δρ| ≤ PCA+0.02", "我们": gen_tab.iloc[3]['结构失真|Δρ|'],
+         "golden": "≤0.174", "偏差": round(float(gen_tab.iloc[3]['结构失真|Δρ|']) - 0.154, 4)},
+        {"指标": "λ=1.0 有关3失败", "我们": str(any(not r for r in sens_tab.loc[sens_tab['λ'] == 1.0, '关3达标'])),
+         "golden": "True", "偏差": ""},
+        {"指标": "λ≤0.5 全达标", "我们": str(bool(all(sens_tab.loc[sens_tab['λ'] <= 0.5, '关3达标']))),
+         "golden": "True", "偏差": ""},
+        {"指标": "模块C 门①方向", "我们": c_tab.iloc[0]['结果'], "golden": "FAIL(校正不改善)", "偏差": ""},
+        {"指标": "模块B 自适应优于固定(乙醇|Δ|)", "我们": f"{b_tab.iloc[1]['乙醇中位|Δ|均值']} vs {b_tab.iloc[0]['乙醇中位|Δ|均值']}",
+         "golden": "0.044 vs 0.046", "偏差": str(b_tab.iloc[1]['乙醇中位|Δ|均值'] <= b_tab.iloc[0]['乙醇中位|Δ|均值'])},
+        {"指标": "迁移缺陷逐项 E≤基酒", "我们": str(mig_ok), "golden": "True", "偏差": ""},
     ]
-    if freq:
-        lines += ["", "## 三、更新频率实验(样本日均, 元)",
-                  "- 仅重优化(信息不变):"]
-        lines += [f"  - {k}: {v:.2f}" for k, v in freq.items()]
-        if vfreq:
-            lines += ["- 理想发布(完全信息上界, 虚拟预报ε≡0):"]
-            lines += [f"  - {k}: {v:.2f}" for k, v in vfreq.items()]
-    (OUT_R / "summary.md").write_text("\n".join(lines), encoding="utf-8")
-    print("\n".join(lines))
+    ver = pd.DataFrame(ver_rows)
+    ver.to_csv(out_t / "Q3_验收对照.csv", index=False, encoding="utf-8-sig")
+    print("[12] golden 验收对照（详见 Q3_验收对照.csv）")
+
+    # ---------- 13. 图 ----------
+    plt.rcParams["font.sans-serif"] = ["Microsoft YaHei", "SimHei"]
+    plt.rcParams["axes.unicode_minus"] = False
+    fig, axes = plt.subplots(1, 2, figsize=(11, 4.5))
+    anchors = ["ethanol..v.v.", "X2.3.butanedione", "DMS", "X4VG", "esters_sum", "kcalperc"]
+    Xc_full = pd.concat([Xc, recompute_derived(beer, ester, sulf, hop)], axis=1)  # 补回派生列供画像图
+    real_m = Xc_full.loc[m_tripel, anchors].median()
+    gen_m = proj_cache["Copula因子(主)"][anchors].median()
+    x = np.arange(len(anchors))
+    axes[0].bar(x - 0.2, real_m, 0.4, label="真实 Tripel 中位", color="#4C72B0")
+    axes[0].bar(x + 0.2, gen_m, 0.4, label="生成 Tripel 中位", color="#C44E52")
+    axes[0].set_xticks(x)
+    axes[0].set_xticklabels(anchors, rotation=30, fontsize=8)
+    axes[0].legend()
+    axes[0].set_title("关2：风格画像锚点（生成 vs 真实）")
+    over_cols = ["DMS", "X2.3.butanedione", "X4VG"]
+    real_over = gate3_over(Xc[m_tripel])
+    gen_over = gate3_over(proj_cache["Copula因子(主)"])
+    x2 = np.arange(len(over_cols))
+    axes[1].bar(x2 - 0.2, [real_over[c] for c in over_cols], 0.4, label="真实", color="#4C72B0")
+    axes[1].bar(x2 + 0.2, [gen_over[c] for c in over_cols], 0.4, label="生成(投影后)", color="#55A868")
+    axes[1].set_xticks(x2)
+    axes[1].set_xticklabels(over_cols)
+    axes[1].legend()
+    axes[1].set_title("关3：缺陷超标率")
+    fig.tight_layout()
+    fig.savefig(out_f / "Q3_关2风格画像.png", dpi=150)
+    plt.close(fig)
+
+    fig, ax = plt.subplots(figsize=(10, 4.5))
+    gs = gen_tab.sort_values("结构失真|Δρ|")
+    ax.bar(range(len(gs)), gs["结构失真|Δρ|"], color="#8172B2")
+    ax.set_xticks(range(len(gs)))
+    ax.set_xticklabels(gs["生成器"], rotation=15, fontsize=8)
+    ax.set_title("生成器结构保真度（模块边 |Δρ|，越小越好）")
+    fig.tight_layout()
+    fig.savefig(out_f / "Q3_结构保真度.png", dpi=150)
+    plt.close(fig)
+
+    fig, ax = plt.subplots(figsize=(9, 4.5))
+    dcols = ["DMS", "X2.3.butanedione", "X4VG", "X.E..2.nonenal"]
+    bb = [float(base_df[c].iloc[0]) for c in dcols]
+    aa = [float(after_df[c].iloc[0]) for c in dcols]
+    x3 = np.arange(len(dcols))
+    ax.bar(x3 - 0.2, bb, 0.4, label=f"基酒 {BASE}", color="#4C72B0")
+    ax.bar(x3 + 0.2, aa, 0.4, label="迁移后", color="#C44E52")
+    ax.set_xticks(x3)
+    ax.set_xticklabels(dcols)
+    ax.legend()
+    ax.set_title("迁移前后缺陷项（迁移后不应升高）")
+    fig.tight_layout()
+    fig.savefig(out_f / "Q3_迁移前后.png", dpi=150)
+    plt.close(fig)
+
+    # ---------- 14. 摘要 ----------
+    (out_r / "summary.md").write_text(
+        "# 问题3 求解摘要\n\n"
+        f"## 摘要（压缩版）\n"
+        f"以 tasting_category_fine 为风格标签，建立“Copula 因子生成 + 四级投影 + 联合约束迁移”的风格条件"
+        f"生成框架。生成评价四方面：结构保真度（模块 {len(edges)} 条边上 |Δρ|：Copula "
+        f"{gen_tab.iloc[3]['结构失真|Δρ|']} vs 独立边缘负对照 {gen_tab.iloc[2]['结构失真|Δρ|']}）、"
+        f"缺陷超标（投影 full 后逐项收敛）、目标风格接近（50 维画像平均差 {img_diff:.2f} 分/0–6）、"
+        f"多样性与重复。迁移用必保模块 A 联合约束投影（SLSQP 单次求解），{BASE} → {STYLE} 后逐项缺陷"
+        f" E≤基酒 达成 = {mig_ok}。模块 B 自适应收缩对 Faro(n=3) 完成对照；模块 C 三门槛 "
+        f"{c_res}，按方案如实报告。\n\n"
+        f"## 关键数字\n"
+        f"- 模块边 {len(edges)} 条，bootstrap 稳定度均值 {freq_mean:.3f}\n"
+        f"- 派生列公式校准 corr: {calib['重算vs存值corr'].to_list()}\n"
+        f"- 迁移前缺陷: {e_base_s}\n"
+        f"- 迁移后缺陷: {e_after_s}\n"
+        f"- 总耗时 {time.time() - t0:.1f}s\n",
+        encoding="utf-8",
+    )
+    print(f"[14] 总耗时 {time.time() - t0:.1f}s；产物目录 {out_t}")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

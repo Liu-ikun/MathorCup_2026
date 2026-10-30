@@ -1,0 +1,6 @@
+﻿dim,期望关键化合物,命中SHAP位置(置换)
+bitternes,bitterness,True
+alcohol,ethanol..v.v.,True
+acetic,acetic_acid.g.L.,False
+lactic,lactic_acid.mg.L.,True
+acidity,lactic_acid.mg.L.,True

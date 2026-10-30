@@ -1,0 +1,170 @@
+﻿cluster,size,members
+0,15,"1,2-dihydro-8-hydroxy-2E-linalool; 2-butyl octanoate; 2-methylbutyl octanoate; 2-phenyl ethyl butyrate; Ethyl hexadecanoate; Ethyl octadecanoate; Ethyl pentadecanoate; Ethyl tetradecanoate; Isobutyl hexanoate; Isopentyl hexanoate; Nerol oxide; Pentyl octanoate; Trans-dihydro-α-terpinyl acetate; Z,Z-geranyl linalool; Z-β-farnesene"
+1,11,Caloric value; Ethanol; Ethyl acetate; Ethyl decanoate; Ethyl hexanoate; Ethyl octanoate; Glycerol; Isoamyl acetate; Isobutyl acetate; Phenethyl acetate; Total ester compounds
+2,11,"2-undecanol; Allo-aromadendrene epoxide; Caryophylla-4,8-dien-5-ol; Caryophyllene oxide; Epicubenol; Humulene epoxide II; Methyl geranate; Neryl propanoate; Tau-muurolol; α-calacorene; α-muurolol"
+3,6,3-furanmethanol; 3-methyl-2-hexanol; 4-methyl-1-pentanol; N-octanol; O-cresol; X-methyl-1-octanol
+4,4,1-propanol; 2-methyl-1-butanol; Isopentyl formate; N-pentanol
+5,4,Alpha-terpineol; Citronellol; Linalool; Total hop aroma compounds
+6,3,Ethyl benzoate; Ethyl phenylacetate; Prenyl isobutyrate
+7,3,4-ethyl-guaiacol; 4-ethyl-phenol; Neryl formate
+8,3,Ethyl linalool; Isoborneol; Terpinen-4-ol
+9,3,Manool; N-dodecanol; N-tetradecanol
+10,2,Ethyl 2-methylbutyrate; Ethyl 3-methylbutyrate
+11,2,Hydrogen sulfide; Total sulfur compounds
+12,2,Isoamyl alcohol; Isobutanol
+13,2,Acetic acid; Total acids
+14,2,Color; Protein
+15,2,Car-3-en-2-one; Dimethoxy-E-citral
+16,2,Butylated hydroxytoluene; Methyl isoeugenol
+17,2,E-nerolidol; Tobacarol
+18,2,Isopropyl hexadecanoate; Manool oxide
+19,1,Acetaldehyde
+20,1,Carbon disulfide
+21,1,Diethyl sulfide
+22,1,Dimethyl sulfide
+23,1,Ethyl propionate
+24,1,Methanethiol
+25,1,Octyl acetate
+26,1,Phenethyl alcohol
+27,1,4-vinylguaiacol
+28,1,Sulfur dioxide
+29,1,Ammonia
+30,1,Betaglucan
+31,1,Lactic acid
+32,1,Iron
+33,1,pH
+34,1,Iso-alpha acids
+35,1,Sugars
+36,1,Carbon dioxide
+37,1,Unfermentables
+38,1,Diacetyl
+39,1,3-methylbutanal
+40,1,Propylene glycol
+41,1,N-propyl acetate
+42,1,Ethyl isobutyrate
+43,1,3-methyl-2-butenal
+44,1,2-methyltetrahydrofuran-3-one
+45,1,Ethyl butyrate
+46,1,Butyl acetate
+47,1,Methylpyrazine
+48,1,Furfural
+49,1,Ethyl lactate
+50,1,Cis-3-hexenol
+51,1,N-hexanol
+52,1,Styrene
+53,1,Furfuryl alcohol
+54,1,2-acetylfuran
+55,1,"2,6-dimethylpyrazine"
+56,1,Amyl acetate
+57,1,Ethyl tiglate
+58,1,Benzaldehyde
+59,1,5-methylfurfural
+60,1,N-heptanol
+61,1,1-octen-3-ol
+62,1,Methionol
+63,1,Isomaltol
+64,1,Methyl heptenone
+65,1,2-pentyl furan
+66,1,Ethyl 3-hexanoate
+67,1,α-phellandrene
+68,1,Dehydroxy-cis-linalool oxide
+69,1,Hexyl acetate
+70,1,Isopentyl butanoate
+71,1,2-ethyl-1-hexanol
+72,1,Beta-phellandrene
+73,1,Limonene
+74,1,Eucalyptol
+75,1,Benzyl alcohol
+76,1,Ethyl 2-hexenoate
+77,1,Phenylacetaldehyde
+78,1,E-β-ocimene
+79,1,Ethyl furoate
+80,1,Ethyl 5-methylhexanoate
+81,1,2-acetylpyrrole
+82,1,Isoamyl lactate
+83,1,Cis-linalool oxide
+84,1,Meta-cymenene
+85,1,Terpinolene
+86,1,2-nonanol
+87,1,N-nonanal
+88,1,2-methyl-benzofuran
+89,1,Heptyl acetate
+90,1,Neo-allo-ocimene
+91,1,Trans-dihydro-β-terpineol
+92,1,Cis-β-terpineol
+93,1,Y-methyl-1-octanol
+94,1,Camphor
+95,1,E-2-nonenal
+96,1,Cis-dihydro-β-terpineol
+97,1,N-nonanol
+98,1,Diethyl succinate
+99,1,Vinyl caprylate
+100,1,Ethyl nicotinate
+101,1,Nerol
+102,1,5-hydroxymethylfurfural
+103,1,Ocimenone
+104,1,Cumin aldehyde
+105,1,Geraniol
+106,1,β-cyclohomocitral
+107,1,Cinnamaldehyde
+108,1,N-decanol
+109,1,2-undecanone
+110,1,Terpinen-4-ol acetate
+111,1,Terpiryl acetate
+112,1,"E,E-2,4-decadienal"
+113,1,4-methoxysalicylaldehyde
+114,1,Ethyl hydrocinnamate
+115,1,Eugenol
+116,1,Gamma-nonalactone
+117,1,Methyl para-anisate
+118,1,E-β-damascenone
+119,1,Ethyl 9-decenoate
+120,1,Vanillin
+121,1,Geosmin
+122,1,Dodecanal
+123,1,"4,8-α-epoxy-caryophyllane"
+124,1,Caryophyllene
+125,1,E-α-ionone
+126,1,Perillyl acetate
+127,1,β-humulene
+128,1,E-β-farnesene
+129,1,Alpha-humulene
+130,1,9-epi-E-caryophyllene
+131,1,Ethyl cinnamate
+132,1,Linalool isovalerate
+133,1,α-terpinyl isobutanoate
+134,1,Germacrene D
+135,1,E-β-ionone
+136,1,Valencene
+137,1,Neryl isobutanoate
+138,1,Z-dihydro-apofarnesal
+139,1,E-dihydro-apofarnesal
+140,1,Z-nerolidol
+141,1,E-ortho-methoxy cinnamaldehyde
+142,1,Caryophyllene alcohol
+143,1,Neryl isovalerate
+144,1,Spathulenol
+145,1,Isopropyl laurate
+146,1,Gamma-eudesmol
+147,1,Tau-cadinol
+148,1,Kongol
+149,1,α-eudesmol
+150,1,14-hydroxy-9-epi-(E)-caryophyllene
+151,1,Eoeniculin
+152,1,Cadalene
+153,1,"2,3-dihydro-farnesol"
+154,1,"E,Z-farnesal"
+155,1,Caryophyllene acetate
+156,1,14-hydroxy-α-humulene
+157,1,"Z,E-farnesal"
+158,1,"Z,Z-farnesol"
+159,1,"Z,E-farnesol"
+160,1,Ambroxide
+161,1,Benzyl benzoate
+162,1,"2E,6E-methyl farnesoate"
+163,1,2-ethylhexyl acrylate
+164,1,Isopropyl tetradecanoate
+165,1,Methyl hexadecanoate
+166,1,13-epi manool oxide
+167,1,Ethyl pentanoate
+168,1,2-ethyl-3-methylpyrazine
